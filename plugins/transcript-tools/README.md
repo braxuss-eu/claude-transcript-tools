@@ -81,7 +81,7 @@ The tools read what Claude Code saved, which is not everything that was in Claud
 
 Subagents can't use these tools. Claude Code gives a subagent's tool calls the `session_id` of the agent that started it, so the tools would read that agent's whole conversation instead of the subagent's own short run, which is already in its context. That reading is rarely what a subagent needs, and it can distract it from its task. The hook recognizes a subagent's call by the `agent_id` Claude Code adds to the hook's input, and refuses it with a reason; the server's instructions also say so, so subagents don't try.
 
-The main agent can still read what its subagents did: their runs appear as blocks under the Agent calls that started them, numbered `a1`, `a2`, …, in searches and in `read_timeline` with `with_subagents`.
+The main agent, on the other hand, can use these tools to see what its subagents did. A subagent's report holds only what it chose to say, but its whole run is saved: every tool call, with its input and result, and the text it wrote. Reading it lets the agent check a report, see how a subagent reached a result, or find out why it failed or stopped. Each run appears as a block under the Agent call that started it, numbered `a1`, `a2`, … within the run. `search_transcript` includes these blocks by default, and `read_timeline` shows them with `with_subagents`, read from the `seq` of the Agent call. A subagent's thinking is saved shortened, like the main agent's.
 
 ### How the tools know the current session
 
