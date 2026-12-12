@@ -6,7 +6,7 @@ Lets Claude search the current session's conversation as Claude Code saved it, i
 |---|---|---|
 | MCP server `transcript_mcp.py` | started by Claude Code | Tools for Claude: `search_transcript` and `read_timeline`, on the current session only. |
 | Hooks `transcript_index.py` | on session start, each prompt, stop, compaction, subagent stop, session end | Keeps the per-session catalog and `sessions.md`. No message text. |
-| Hook `fill_session.py` | before each `search_transcript` / `read_timeline` call | Puts the calling session's id into the call and approves it. |
+| Hook `fill_session.py` | before each `search_transcript` / `read_timeline` call | Puts the calling session's id into the call and approves it. Refuses calls from subagents. |
 | `transcript_search.py` | by hand, and used by the MCP server | Rebuilds a session's timeline from the raw transcripts on demand, prints what was asked, keeps nothing. |
 
 > **Warning: permissions and the session hook.** The plugin's PreToolUse hook does two things for `search_transcript` and `read_timeline`: it sets which session they read (the calling one), and it approves the call without asking, in every permission mode (default, plan, accept edits and auto), not only in auto mode. You are not asked before these two tools run. Both tools are read-only and the hook limits them to the calling session's own transcript. If that hook is disabled, nothing sets the session: the tools refuse calls without one, but an agent that passes another session's full id itself would read that session, so it could read other conversations on this machine. The plugin has no tool for other sessions; only the command-line `transcript_search.py`, run by hand, reads them.
@@ -72,13 +72,16 @@ The tools read what Claude Code saved, which is not everything that was in Claud
 
 - **Saved word for word:** the user's messages, the text of Claude's replies, tool calls and their results.
 - **Added text first:** a user message can begin with text Claude Code added to it, such as `<system-reminder>` blocks, before the user's own words.
+- **Answers as tool results:** some tools ask the user something, and the answer comes back as that tool's result, so some of what the user said is a `tool_result`, not a `user_prompt`.
 - **Thinking is shortened:** Claude Code saves a shortened version, sometimes empty. Something Claude only thought, and never wrote in a reply or a tool call, may not be there at all.
 - **Not there, or hidden:** the system prompt, tool definitions and other context given outside the messages.
 - **Compaction summaries** are hidden by default, so the original messages are shown instead.
 
 ### Subagents
 
-A subagent calling these tools reads the session of the agent that started it, not a session of its own: the main timeline is the conversation between the user and that agent. Subagent runs, its own among them, appear as blocks under the Agent calls that started them, numbered `a1`, `a2`, …, and `read_timeline` shows them only with `with_subagents`. The server's instructions tell subagents this, so they know what they are reading: the caller's conversation can give them context their prompt left out, while their own short run is already in their context.
+Subagents can't use these tools. Claude Code gives a subagent's tool calls the `session_id` of the agent that started it, so the tools would read that agent's whole conversation instead of the subagent's own short run, which is already in its context. That reading is rarely what a subagent needs, and it can distract it from its task. The hook recognizes a subagent's call by the `agent_id` Claude Code adds to the hook's input, and refuses it with a reason; the server's instructions also say so, so subagents don't try.
+
+The main agent can still read what its subagents did: their runs appear as blocks under the Agent calls that started them, numbered `a1`, `a2`, …, in searches and in `read_timeline` with `with_subagents`.
 
 ### How the tools know the current session
 

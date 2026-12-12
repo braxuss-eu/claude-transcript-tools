@@ -21,7 +21,7 @@ sys.dont_write_bytecode = True  # keep the plugin folder clean
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import transcript_search as ts  # noqa: E402
 
-SERVER_INFO = {"name": "transcript-tools", "version": "0.3.0"}
+SERVER_INFO = {"name": "transcript-tools", "version": "0.4.0"}
 DEFAULT_PROTOCOL = "2025-06-18"
 MAX_CHARS = 60000
 
@@ -35,6 +35,8 @@ INSTRUCTIONS = (
     "results.\n"
     "- A user message can begin with text Claude Code added to it, such as <system-reminder> blocks, "
     "before the user's own words.\n"
+    "- Some tools ask the user something, and the user's answer comes back as that tool's result. So some "
+    "of what the user said is a tool_result, not a user_prompt.\n"
     "- Your thinking is saved shortened, sometimes empty: it is not what you actually reasoned. Something "
     "you only thought, and never wrote in a reply or a tool call, may not be there at all. If you can't "
     "find something you remember writing, you may only have thought it: look at the nearest thinking "
@@ -43,24 +45,12 @@ INSTRUCTIONS = (
     "are not in it, or are hidden by these tools.\n"
     "- Compaction summaries are hidden by default, so you read the original messages instead.\n"
     "Both tools cover only the current session; they can't read other sessions.\n"
-    "\n"
-    "If you are a subagent (another agent started you with a prompt, and you report back to it):\n"
-    "- The current session is not yours but your caller's. The main timeline (seq 1, 2, ...) is the "
-    "conversation between the user and the agent that started you, which you were not part of. It can "
-    "give you context your prompt left out, such as what the user asked for or what was decided earlier.\n"
-    "- Subagent runs, yours among them, appear as blocks under the calls that started them, numbered a1, "
-    "a2, ... within each run. A search shows matches in them too; the header of each block says which "
-    "subagent it is. read_timeline shows them only with with_subagents.\n"
-    "- Your own run is short and already in your context, so you will rarely need to read it here."
+    "Subagents can't use these tools: calls from a subagent are refused."
 )
 
 # Kinds a search can match. attachment and meta are left out: both tools always hide them.
 KINDS = ["user_prompt", "assistant_text", "thinking", "tool_use", "tool_result", "command",
          "compact_summary", "system"]
-
-# For both tools: a subagent otherwise expects "the current session" to be its own run.
-SUBAGENT_NOTE = ("If you are a subagent, the current session is the conversation of the agent that started "
-                 "you; subagent runs, yours among them, appear in it as blocks numbered a1, a2, ... ")
 
 # What a row of output means, for both tools.
 ROWS_NOTE = ("Each row: seq, compaction period (e0 = before the first compaction, eN = after compaction N), "
@@ -79,7 +69,9 @@ SEARCH_PROPS = {
     "context": {"type": "integer", "default": 2,
                 "description": "Messages of context before and after each match (0 or more)."},
     "kinds": {"type": "array", "items": {"type": "string", "enum": KINDS},
-              "description": "Only match messages of these kinds. compact_summary needs hide_summaries false."},
+              "description": "Only match messages of these kinds. compact_summary needs hide_summaries false. "
+                             "user_prompt is what the user typed; the user's answers to tools that ask them "
+                             "something are tool_result, so include both to find what the user said."},
     "compaction_period": {"type": "integer",
                           "description": "Only match in this period: 0 = before the first compaction, "
                                          "N = after compaction N."},
@@ -116,7 +108,7 @@ TOOLS = [
     {
         "name": "search_transcript",
         "description": "Search the current session's full transcript (all compaction periods, subagents and "
-                       "stored tool outputs), newest matches first. " + RECORD_NOTE + SUBAGENT_NOTE +
+                       "stored tool outputs), newest matches first. " + RECORD_NOTE +
                        "Each match is shown in its place in the "
                        "timeline with context, marked with ▶ and its text with «…». " + ROWS_NOTE +
                        "To read around a match in the main conversation, use read_timeline with its seq: "
@@ -131,7 +123,7 @@ TOOLS = [
     {
         "name": "read_timeline",
         "description": "Read part of the current session as one timeline (no dead branches), in chronological "
-                       "order. " + RECORD_NOTE + SUBAGENT_NOTE +
+                       "order. " + RECORD_NOTE +
                        "By default it reads backward from the newest message: the last "
                        "`count` messages. Give before_seq to look further back (skipping the most recent ones), "
                        "or from_seq to read forward from a point. seq numbers count from the start of the session, "
