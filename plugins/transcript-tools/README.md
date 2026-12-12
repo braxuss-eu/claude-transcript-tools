@@ -76,6 +76,10 @@ The tools read what Claude Code saved, which is not everything that was in Claud
 - **Not there, or hidden:** the system prompt, tool definitions and other context given outside the messages.
 - **Compaction summaries** are hidden by default, so the original messages are shown instead.
 
+### Subagents
+
+A subagent calling these tools reads the session of the agent that started it, not a session of its own: the main timeline is the conversation between the user and that agent. Subagent runs, its own among them, appear as blocks under the Agent calls that started them, numbered `a1`, `a2`, …, and `read_timeline` shows them only with `with_subagents`. The server's instructions tell subagents this, so they know what they are reading: the caller's conversation can give them context their prompt left out, while their own short run is already in their context.
+
 ### How the tools know the current session
 
 `search_transcript` and `read_timeline` take a `session_id` argument that Claude never sets; their schema says so. The plugin's PreToolUse hook (`fill_session.py`) runs before each call to these two tools, reads the `session_id` Claude Code gives every hook (the session making that call), and returns it in `updatedInput`, overwriting anything the agent wrote. The server then reads only that session. If the hook didn't run, the call has no `session_id` and the server refuses it. The server also accepts only a full session id and matches it exactly, never as a prefix. So, while the hook runs, these tools read only the calling session, even when one process or MCP connection serves several.
