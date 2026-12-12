@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "transcript-tools": {
+      "command": "python3",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/transcript_mcp.py"]
+    }
+  }
+}

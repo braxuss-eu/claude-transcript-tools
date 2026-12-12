@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "^mcp__plugin_transcript-tools_transcript-tools__(search_transcript|read_timeline)$",
+        "hooks": [{ "type": "command", "command": "python3", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/fill_session.py"], "timeout": 10 }]
+      }
+    ],
+    "SessionStart":     [{ "hooks": [{ "type": "command", "command": "python3", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/transcript_index.py"], "timeout": 15 }] }],
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "python3", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/transcript_index.py"], "timeout": 15 }] }],
+    "PreCompact":       [{ "hooks": [{ "type": "command", "command": "python3", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/transcript_index.py"], "timeout": 15 }] }],
+    "Stop":             [{ "hooks": [{ "type": "command", "command": "python3", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/transcript_index.py"], "timeout": 15 }] }],
+    "SubagentStop":     [{ "hooks": [{ "type": "command", "command": "python3", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/transcript_index.py"], "timeout": 15 }] }],
+    "SessionEnd":       [{ "hooks": [{ "type": "command", "command": "python3", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/transcript_index.py"], "timeout": 15 }] }]
+  }
+}

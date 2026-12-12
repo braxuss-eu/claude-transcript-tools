@@ -1,0 +1,14 @@
+{
+  "name": "transcript-tools-local",
+  "description": "Marketplace for the transcript-tools plugin",
+  "owner": {
+    "name": "Braxuss"
+  },
+  "plugins": [
+    {
+      "name": "transcript-tools",
+      "source": "./plugins/transcript-tools",
+      "description": "Search the full transcript of the current Claude Code session across compactions, and keep a per-session catalog of transcript files. Warning: its hook approves search_transcript and read_timeline without asking, in every permission mode (default, plan, accept edits and auto), and sets which session they read. If that hook is disabled, the session they read is whatever the agent passes, so an agent could read other conversations on this machine."
+    }
+  ]
+}

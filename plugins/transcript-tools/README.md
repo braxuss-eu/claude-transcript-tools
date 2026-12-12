@@ -1,0 +1,188 @@
+# transcript-tools: a Claude Code plugin
+
+Lets Claude search the full transcript of the current session, including everything before any compaction, as one timeline without summaries. Also keeps a small per-session catalog of transcript files, with a log of what was observed about them, because Claude Code's transcript storage isn't documented. Python 3 standard library only. Nothing modifies the transcripts or copies their text.
+
+| Part | Runs | Does |
+|---|---|---|
+| MCP server `transcript_mcp.py` | started by Claude Code | Tools for Claude: `search_transcript` and `read_timeline` on the current session; `search_other_sessions` only when the user asks. |
+| Hooks `transcript_index.py` | on session start, each prompt, stop, compaction, subagent stop, session end | Keeps the per-session catalog and `sessions.md`. No message text. |
+| Hook `fill_session.py` | before each `search_transcript` / `read_timeline` call | Puts the calling session's id into the call and approves it. |
+| `transcript_search.py` | by hand, and used by the MCP server | Rebuilds a session's timeline from the raw transcripts on demand, prints what was asked, keeps nothing. |
+
+> **Warning: permissions and the session hook.** The plugin's PreToolUse hook does two things for `search_transcript` and `read_timeline`: it sets which session they read (the calling one), and it approves the call without asking, in every permission mode (default, plan, accept edits and auto), not only in auto mode. You are not asked before these two tools run. Both tools are read-only and the hook limits them to the calling session's own transcript. If that hook is disabled, nothing sets the session: the tools refuse calls without one, but an agent that passes a session id itself would read that session, so it could read other conversations on this machine. `search_other_sessions` is never auto-approved; it goes through the normal permission flow, and its description orders the agent not to use it unless the user asks.
+
+## Install
+
+Requires Claude Code and `python3` on the PATH. On Windows, the python.org and Microsoft Store installers both provide `python3`.
+
+The plugin is installed from a marketplace. The repository root, two folders above this README (the folder that contains `.claude-plugin/marketplace.json`), is a local marketplace named `transcript-tools-local`.
+
+1. Add the marketplace, giving the path of the repository root:
+   ```
+   claude plugin marketplace add C:/path/to/claude-transcript-tools
+   ```
+2. Install the plugin from it:
+   ```
+   claude plugin install transcript-tools@transcript-tools-local
+   ```
+3. Start a new session, or run `/reload-plugins` in an open one.
+
+The same can be done inside a session: `/plugin marketplace add C:/path/to/claude-transcript-tools`, then install `transcript-tools` from the `/plugin` menu. A plugin installed at user scope is available in the terminal, the desktop app and the VS Code extension.
+
+If you previously added `transcript_index.py` hooks to `~/.claude/settings.json` by hand, remove them, or every hook will run twice.
+
+Optional: catalog the sessions already on disk. Otherwise a session is added the first time a hook runs in it.
+```
+python3 <plugin folder>/scripts/transcript_index.py --scan
+```
+
+To remove it: `claude plugin uninstall transcript-tools`. The index in `~/.claude/transcript-index/` is left in place; delete that folder too if you want nothing left behind.
+
+## How a transcript is organized (observed in Claude Code 2.1.339 to 2.1.345, not documented)
+
+- **One file per session, only ever appended to.** Each session writes `~/.claude/projects/<project>/<session>.jsonl`, one JSON object per line.
+- **Most lines are noise.** Lines without a `uuid` (API requests, titles, snapshots and so on) aren't part of the conversation.
+- **The conversation is a linked list.** Every entry (prompt, response block, tool call, tool result, attachment) has its own `uuid`, and its `parentUuid` is the entry before it. One model response becomes several entries: thinking, text, each tool call.
+- **Compaction starts a new list without deleting the old one.** It appends a `system`/`compact_boundary` entry with `parentUuid: null` and `logicalParentUuid` pointing at the last message before the compaction. Then comes the summary, marked `isCompactSummary: true`, and the conversation continues from it.
+- **Parallel tool calls branch the list slightly.** Two entries share a parent: the next tool call and a tool result.
+- **A rewind or edited prompt leaves a dead branch.** The new prompt points to an earlier message, and what followed the old one is no longer part of the conversation.
+- **Subagents have their own transcripts,** at `<session>/subagents/agent-<id>.jsonl`. The `.meta.json` next to each names the `toolUseId` of the Agent call that started it.
+- **Large tool outputs are stored separately,** in `<session>/tool-results/`. The tool result in the transcript only names that file.
+
+### The timeline
+
+`transcript_search.py` turns that into one conversation:
+
+1. It walks back from the newest message, jumping across each compaction through `logicalParentUuid`, to find the current conversation.
+2. It keeps entries in the order they were written (the real chronological order) and drops dead branches. Parallel tool calls stay in.
+3. It numbers each entry with `seq`, and `epoch` says how many compactions came before it: 0 means before the first one.
+4. Subagent entries are numbered within the subagent and attached to the Agent call that started them.
+5. Large tool outputs are attached to their tool results.
+
+## MCP tools
+
+| Tool | Scope |
+|---|---|
+| `search_transcript` | Current session: regex search with context, filters by message kind, compaction period and time. Includes subagents and large tool outputs stored outside the transcript. Compaction summaries are ignored by default, so matches are original messages. |
+| `read_timeline` | Current session: read by sequence number (`seq`), up to 150 messages per call. |
+| `search_other_sessions` | Other sessions on this machine. Its description and the server's instructions order Claude to use it only when the user explicitly asks. |
+
+### How the tools know the current session
+
+`search_transcript` and `read_timeline` take a `session_id` argument that Claude never sets; their schema says so. The plugin's PreToolUse hook (`fill_session.py`) runs before each call to these two tools, reads the `session_id` Claude Code gives every hook (the session making that call), and returns it in `updatedInput`, overwriting anything the agent wrote. The server then reads only that session. If the hook didn't run, the call has no `session_id` and the server refuses it. So, while the hook runs, these tools read only the calling session, even when one process or MCP connection serves several.
+
+Auto mode reviews a tool call before hooks run and won't approve a call whose input a hook then changed, so the hook also returns `permissionDecision: "allow"` for these two tools. Without it they would be denied in auto mode unless you had approved them in manual mode first. `search_other_sessions` is not touched by the hook.
+
+## Searching
+
+```
+python3 transcript_search.py search PATTERN [options]
+  -F                 literal string instead of a regex
+  -i                 ignore case
+  -C N / -B N / -A N context, counted in messages (default 2)
+  --session ID       session id or prefix (repeatable); default: all sessions
+  --project TEXT     only projects whose folder name contains TEXT
+  --kind K1,K2       only match these kinds (user_prompt, assistant_text, tool_use, tool_result, ...)
+  --epoch N          only match in this compaction period (0 = before the first compaction)
+  --since/--until    timestamp prefixes, e.g. YYYY-MM-DD or YYYY-MM-DDTHH
+  --main-only        skip subagent transcripts
+  --no-spills        skip large tool outputs stored separately
+  --no-summaries     hide compaction summaries (match and context use only the original text)
+  --all              also show attachments and meta entries
+  --width N          max characters per message (0 = full)
+  --max N            stop after N matching messages
+```
+
+Each hit is shown in its place in the timeline:
+
+```
+━━ session 0b7c2e4a-…  Add CSV export  [c--src-example-app]
+── main · seq 41–45 · before compaction 1
+      41 e0 09:12:03 assistant_text           The export endpoint now streams rows instead of building the whole file…
+ ▶    43 e0 09:14:27 user_prompt              …keep the same «delimiter» as the import screen…
+```
+
+- **Matches:** marked with `▶`, and the matching text with `«…»`.
+- **The header** says whether the hit is in the main conversation or in a subagent (with the main `seq` of the Agent call that started it), and which compaction period it's in.
+- **Matches inside a large tool output** appear under the tool result that produced it, with the file name and line number.
+
+## The whole timeline
+
+```
+python3 transcript_search.py timeline SESSION [--from N] [--to M] [--with-subagents] [--no-summaries] [--all] [--width N]
+python3 transcript_search.py timeline SESSION --format jsonl > timeline.jsonl
+```
+
+`--format jsonl` writes the cleaned-up conversation as one JSON object per message, with full text: `seq`, `epoch`, `timestamp`, `kind`, `tool`, `tool_use_id`, `agent_id`, `branch`, `uuid`, `file`, `line`, `spills`, `text`. It has no dead branches and no noise lines. Redirect it to a file if you want to work on it, and delete the file when you're done; nothing else keeps a copy.
+
+`python3 transcript_search.py sessions [--project TEXT]` lists sessions.
+
+## The catalog: `~/.claude/transcript-index/`
+
+The catalog records which files belong to each session, the session's name and project, and what has been observed about its files over time. It never reads message content: it looks at file sizes, a fingerprint of each file's first 4 KB, and, in newly added bytes only, the lines that carry the session's title or working directory.
+
+| File | Contents |
+|---|---|
+| `sessions.md` | Every session grouped by project (working directory), newest first: last activity, name, session id, status. Regenerated whenever it would change; edits are overwritten. |
+| `sessions/<session>.json` | Current state of one session: `session_id`, `name`, `custom_title`, `ai_title`, `project_dir`, `cwd`, `last_activity`, `current_path` (the transcript path the hooks last reported), `gone_since` (set when all its files have disappeared), and `files[]`. |
+| `sessions/<session>.events.jsonl` | Append-only log of what was observed for that session, one event per line with a timestamp. |
+| `errors.log` | Failures of the indexer itself. |
+
+Each entry in `files[]` has `path`, `role` (`main`, `subagent` or `tool_result`), `status` (`ok` or `missing`), `size`, `head_len` + `head_sha1` (the fingerprint of the first 4 KB, used to detect replacement), and for main transcripts `scanned_to` (how far it has been scanned for title and cwd lines).
+
+### Session names
+
+Claude Code writes `ai-title` entries (`aiTitle`) into the transcript, and the generated title can change during a session. Renaming a session appends a `custom-title` entry (`customTitle`), plus an `agent-name` entry with the same value. A custom title takes priority over the generated one: `name` is the latest custom title if there is one, otherwise the latest generated title. Any other entry type ending in `title` is treated as a custom title. Each change is logged as `name_changed`, with `source` `ai` or `custom`.
+
+`--scan` only treats files named `<uuid>.jsonl` as transcripts, so files with any other name, such as manual copies, are skipped. Files reported by hooks are recorded whatever their name.
+
+### When it runs
+
+| Trigger | Work |
+|---|---|
+| UserPromptSubmit, Stop, PreCompact, SubagentStop, SessionEnd | Checks the current session only. |
+| SessionStart | Checks the current session, then every other known session, then prunes. |
+| `--scan` | Adds sessions found on disk that aren't in the catalog, then checks every known session. |
+| `--prune DAYS` | Deletes the state and events of sessions gone for more than DAYS days. |
+
+### Safe to run as a hook
+
+`transcript_index.py` is built to run on every hook event without getting in the way:
+
+- **Never blocks Claude:** it always exits with code 0 and never writes to stdout. Errors go to `errors.log`.
+- **Never collides with itself:** a lock file serializes runs, treated as stale after 30 s. If the lock is busy, the run exits and the next one catches up.
+- **Cheap:** a run checks file sizes, reads the first 4 KB of each file, and scans only the bytes added since the last run, parsing just the lines that carry a title or the working directory.
+
+### Pruning
+
+When all of a session's files have disappeared, which is what Claude Code's own cleanup does after `cleanupPeriodDays`, the session is marked with `gone_since` and a `session_gone` event. Its records are kept for `TRANSCRIPT_INDEX_KEEP_DAYS` days (default 30) and then deleted at the next SessionStart. Run `--prune DAYS` to do the same by hand.
+
+### Events
+
+| Event | Meaning |
+|---|---|
+| `file_found` | A file that already existed when the session was first catalogued. |
+| `file_created` | A new file appeared for a session already in the catalog: a subagent transcript, a stored tool output, or a new main transcript. |
+| `file_switched` | A hook reported a different `transcript_path` for the session. Both paths are recorded. |
+| `file_shrunk` | A file got smaller. Content may have been lost. |
+| `file_replaced` | A file's first 4 KB changed. It was rewritten, not appended to. |
+| `file_missing` | A file of the session disappeared. |
+| `file_reappeared` | A missing file is back. |
+| `session_gone` | All of the session's files have disappeared. |
+| `session_back` | A file of a gone session reappeared. |
+| `name_changed` | The session's name changed (`old`, `new`, and `source`: `ai` or `custom`). |
+| `session_id_mismatch` | A hook's `session_id` differs from the `sessionId` inside its transcript. |
+
+A file growing is normal, so it isn't logged. Each change is logged once: after an event, the new size and fingerprint become the reference.
+
+### Environment variables
+
+| Variable | Default | Used by |
+|---|---|---|
+| `TRANSCRIPT_INDEX_DIR` | `~/.claude/transcript-index` | both tools |
+| `CLAUDE_PROJECTS_DIR` | `~/.claude/projects` | both tools |
+| `TRANSCRIPT_INDEX_KEEP_DAYS` | `30` | `transcript_index.py` |
+
+## License
+
+Apache License 2.0. See [LICENSE](../../LICENSE).
