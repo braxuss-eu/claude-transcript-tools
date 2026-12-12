@@ -1,6 +1,6 @@
 {
   "name": "transcript-tools",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Search the full transcript of the current Claude Code session across compactions (MCP tools), and keep a per-session catalog of transcript files with a log of observed changes (hooks). Warning: its hook approves search_transcript and read_timeline without asking, in every permission mode (default, plan, accept edits and auto), and sets which session they read. If that hook is disabled, the session they read is whatever the agent passes, so an agent could read other conversations on this machine.",
   "author": {
     "name": "Braxuss"

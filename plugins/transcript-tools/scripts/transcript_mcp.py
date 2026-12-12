@@ -26,10 +26,20 @@ DEFAULT_PROTOCOL = "2025-06-18"
 MAX_CHARS = 60000
 
 INSTRUCTIONS = (
-    "These tools read the raw transcript of the current Claude Code session, including everything "
-    "before any compaction, as one timeline without summaries. Use search_transcript or read_timeline "
-    "when you need something from earlier in this session that is no longer in your context (an exact "
-    "earlier message, decision, error, command or tool output), instead of saying you can't remember.\n"
+    "These tools read the current session's conversation as Claude Code saved it on disk, including "
+    "everything before any compaction, as one timeline. Use search_transcript or read_timeline when you "
+    "need something from earlier in this session that is no longer in your context (an exact earlier "
+    "message, decision, error, command or tool output), instead of saying you can't remember.\n"
+    "The saved conversation is not the same as what was in your context:\n"
+    "- Saved word for word: the user's messages, the text of your replies, your tool calls and their "
+    "results.\n"
+    "- A user message can begin with text Claude Code added to it, such as <system-reminder> blocks, "
+    "before the user's own words.\n"
+    "- Your thinking is saved shortened, sometimes empty: it is not what you actually reasoned. Something "
+    "you only thought, and never wrote in a reply or a tool call, may not be there at all.\n"
+    "- Your system prompt, tool definitions and other context Claude Code gave you outside the messages "
+    "are not in it, or are hidden by these tools.\n"
+    "- Compaction summaries are hidden by default, so you read the original messages instead.\n"
     "Both tools cover only the current session; they can't read other sessions."
 )
 
@@ -40,6 +50,12 @@ KINDS = ["user_prompt", "assistant_text", "thinking", "tool_use", "tool_result",
 # What a row of output means, for both tools.
 ROWS_NOTE = ("Each row: seq, compaction period (e0 = before the first compaction, eN = after compaction N), "
              "time in UTC, kind (with the tool's name), text. ")
+
+# What the saved conversation holds, for both tools: an agent otherwise expects its own full context.
+RECORD_NOTE = ("It reads the conversation as saved, not your context: messages, your replies, tool calls and "
+               "results are word for word, but thinking is saved shortened and may not match what you "
+               "reasoned, a user message can start with text Claude Code added (<system-reminder>), and your "
+               "system prompt is not there. ")
 
 SEARCH_PROPS = {
     "pattern": {"type": "string", "description": "Regular expression (Python syntax) to search for."},
@@ -85,7 +101,8 @@ TOOLS = [
     {
         "name": "search_transcript",
         "description": "Search the current session's full transcript (all compaction periods, subagents and "
-                       "stored tool outputs), newest matches first. Each match is shown in its place in the "
+                       "stored tool outputs), newest matches first. " + RECORD_NOTE +
+                       "Each match is shown in its place in the "
                        "timeline with context, marked with ▶ and its text with «…». " + ROWS_NOTE +
                        "To read around a match in the main conversation, use read_timeline with its seq: "
                        "from_seq to read it and what followed, or before_seq for what led to it (before_seq "
@@ -99,11 +116,12 @@ TOOLS = [
     {
         "name": "read_timeline",
         "description": "Read part of the current session as one timeline (no dead branches), in chronological "
-                       "order. By default it reads backward from the newest message: the last `count` messages. "
-                       "Give before_seq to look further back (skipping the most recent ones), or from_seq to read "
-                       "forward from a point. seq numbers count from the start of the session and have gaps: "
-                       "hidden entries (attachments, meta, empty thinking, compaction summaries) use numbers "
-                       "too. " + ROWS_NOTE + "A footer gives what was hidden, how many messages were cut to "
+                       "order. " + RECORD_NOTE + "By default it reads backward from the newest message: the last "
+                       "`count` messages. Give before_seq to look further back (skipping the most recent ones), "
+                       "or from_seq to read forward from a point. seq numbers count from the start of the session, "
+                       "and a-numbers from the start of their subagent; both have gaps, because hidden entries "
+                       "(attachments, meta, empty thinking, compaction summaries) use numbers too. " + ROWS_NOTE +
+                       "A footer gives what was hidden, how many messages were cut to "
                        "width, whether the size limit stopped the read, and the before_seq / from_seq to continue "
                        "with. " + ALONE_NOTE,
         "inputSchema": {"type": "object", "properties": {

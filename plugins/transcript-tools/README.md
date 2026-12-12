@@ -1,6 +1,6 @@
 # transcript-tools: a Claude Code plugin
 
-Lets Claude search the full transcript of the current session, including everything before any compaction, as one timeline without summaries. Also keeps a small per-session catalog of transcript files, with a log of what was observed about them, because Claude Code's transcript storage isn't documented. Python 3 standard library only. Nothing modifies the transcripts or copies their text.
+Lets Claude search the current session's conversation as Claude Code saved it, including everything before any compaction, as one timeline that shows the original messages rather than compaction summaries. Also keeps a small per-session catalog of transcript files, with a log of what was observed about them, because Claude Code's transcript storage isn't documented. Python 3 standard library only. Nothing modifies the transcripts or copies their text.
 
 | Part | Runs | Does |
 |---|---|---|
@@ -65,6 +65,16 @@ To remove it: `claude plugin uninstall transcript-tools`. The index in `~/.claud
 |---|---|
 | `search_transcript` | Current session: regex search with context, filters by message kind, compaction period and time. Includes subagents and large tool outputs stored outside the transcript. Compaction summaries are ignored by default, so matches are original messages. Newest matches first, so a match limit keeps the most recent ones. |
 | `read_timeline` | Current session, looking back from the newest message: by default the last `count` messages (default 50, at most 150), in chronological order. `before_seq` looks further back, skipping the most recent; `from_seq` reads forward from a point instead. `seq` numbers count from the start of the session; hidden entries use them too, so a footer gives how many were hidden and of what kind, how many messages were cut to `width`, whether the size limit stopped the read, and the `before_seq` / `from_seq` to continue with. |
+
+### What the saved conversation holds
+
+The tools read what Claude Code saved, which is not everything that was in Claude's context. The server's instructions and both tool descriptions say so, because an agent otherwise expects to find its whole context, and is misled when it doesn't:
+
+- **Saved word for word:** the user's messages, the text of Claude's replies, tool calls and their results.
+- **Added text first:** a user message can begin with text Claude Code added to it, such as `<system-reminder>` blocks, before the user's own words.
+- **Thinking is shortened:** Claude Code saves a shortened version, sometimes empty. Something Claude only thought, and never wrote in a reply or a tool call, may not be there at all.
+- **Not there, or hidden:** the system prompt, tool definitions and other context given outside the messages.
+- **Compaction summaries** are hidden by default, so the original messages are shown instead.
 
 ### How the tools know the current session
 
