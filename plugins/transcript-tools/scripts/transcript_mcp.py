@@ -21,7 +21,7 @@ sys.dont_write_bytecode = True  # keep the plugin folder clean
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import transcript_search as ts  # noqa: E402
 
-SERVER_INFO = {"name": "transcript-tools", "version": "0.4.0"}
+SERVER_INFO = {"name": "transcript-tools", "version": "0.4.1"}
 DEFAULT_PROTOCOL = "2025-06-18"
 MAX_CHARS = 60000
 
@@ -30,6 +30,12 @@ INSTRUCTIONS = (
     "everything before any compaction, as one timeline. Use search_transcript or read_timeline when you "
     "need something from earlier in this session that is no longer in your context (an exact earlier "
     "message, decision, error, command or tool output), instead of saying you can't remember.\n"
+    "They also show what your subagents did. A subagent's report is only what it chose to tell you, but "
+    "its whole run is saved: every tool call it made, with its input and result, and the text it wrote. "
+    "Read it to check a report, to see how a subagent reached a result, or to find out why it failed or "
+    "stopped. Each run is a block under the Agent call that started it, numbered a1, a2, ... within the "
+    "run: search_transcript includes these blocks by default, and read_timeline shows them with "
+    "with_subagents, from the seq of the Agent call. A subagent's thinking is saved shortened, like yours.\n"
     "The saved conversation is not the same as what was in your context:\n"
     "- Saved word for word: the user's messages, the text of your replies, your tool calls and their "
     "results.\n"
@@ -115,7 +121,8 @@ TOOLS = [
                        "from_seq to read it and what followed, or before_seq for what led to it (before_seq "
                        "excludes that seq itself; give seq + 1 to include the match). Matches inside a subagent "
                        "are numbered within it (a1, a2, …), not as main seqs: the block's header gives the "
-                       "read_timeline call that shows them. " + ALONE_NOTE,
+                       "read_timeline call that shows them. To see what a subagent did, search for something from its "
+                       "task or its report: the matches show its own tool calls and results. " + ALONE_NOTE,
         "inputSchema": {"type": "object", "properties": {**SEARCH_PROPS, **SESSION_PROP},
                         "required": ["pattern"]},
         "annotations": {"title": "Search this session", "readOnlyHint": True, "openWorldHint": False},
@@ -142,8 +149,10 @@ TOOLS = [
                       "description": "Main-conversation messages to return, 1 to 150."},
             "with_subagents": {"type": "boolean", "default": False,
                                "description": "Also show each subagent's messages under the call that started it, "
-                                              "numbered within the subagent (a1, a2, …). They don't count toward "
-                                              "`count`, but do count toward the size limit."},
+                                              "numbered within the subagent (a1, a2, …): its tool calls, their "
+                                              "results and its text, beyond the report it handed back. Use it "
+                                              "with from_seq set to the seq of the Agent call. They don't count "
+                                              "toward `count`, but do count toward the size limit."},
             "hide_summaries": {"type": "boolean", "default": True,
                                "description": "Hide compaction summaries. The line marking each compaction still "
                                               "shows."},
