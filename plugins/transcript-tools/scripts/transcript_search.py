@@ -328,23 +328,42 @@ def clip(text: str, width: int, rx=None) -> str:
     if rx is not None:
         m = rx.search(t)
         if m and m.end() > width:
-            start = max(0, m.start() - width // 3)
-            return "…" + mark(t[start:start + width - 2], rx) + "…"
-    return mark(t[:width - 1], rx) + "…"
+            # A window around the match; "…" and the counts only on the sides actually cut.
+            start = max(0, min(m.start() - width // 3, len(t) - (width - 2)))
+            shown = t[start:start + width - 2]
+            cut_before, cut_after = start, len(t) - start - len(shown)
+            counts = "/".join(c for c in (f"-{cut_before}" if cut_before else "",
+                                          f"+{cut_after}" if cut_after else "") if c)
+            return (("…" if cut_before else "") + mark(shown, rx) + ("…" if cut_after else "")
+                    + f" [{counts} chars]")
+    shown = t[:width - 1]
+    return mark(shown, rx) + f"… [+{len(t) - len(shown)} chars]"
+
+
+def hidden_label(e: dict) -> str:
+    """Why visible() hides this entry, as a short label for the timeline footer."""
+    if e["kind"] == "thinking" and not e["text"]:
+        return "empty thinking"
+    return e["kind"]
 
 
 def mark(t: str, rx) -> str:
     return rx.sub(lambda m: f"«{m.group(0)}»", t) if rx is not None else t
 
 
+def seq_label(e: dict) -> str:
+    """A subagent entry's number counts within its subagent: "a12", so it can't pass for a main seq."""
+    return f"a{e['seq']}" if e["branch"] == "subagent" else str(e["seq"])
+
+
 def row(e: dict, args, prefix: str = "   ", rx=None) -> str:
     if e["kind"] == "compact_boundary":
         c = e["compact"] or {}
-        return (f"{prefix}{e['seq']:>5}  ===== compaction {e['epoch']} ({c.get('trigger')}, "
+        return (f"{prefix}{seq_label(e):>5}  ===== compaction {e['epoch']} ({c.get('trigger')}, "
                 f"{c.get('preTokens')} -> {c.get('postTokens')} tokens) {e['ts'][:19]} =====")
     label = e["kind"] + (f":{e['tool']}" if e["tool"] else "")
     tag = f" [{e['branch']}]" if e["branch"] == "detached" else ""
-    return f"{prefix}{e['seq']:>5} e{e['epoch']} {e['ts'][11:19]} {label:<24}{tag} {clip(e['text'], args.width, rx)}"
+    return f"{prefix}{seq_label(e):>5} e{e['epoch']} {e['ts'][11:19]} {label:<24}{tag} {clip(e['text'], args.width, rx)}"
 
 
 # ------------------------------------------------------------------- search
@@ -386,7 +405,7 @@ def cmd_search(args) -> int:
     sessions = discover_sessions()
     sids = pick_sessions(sessions, args.session, args.project)
     use_prefilter = raw_prefilter_ok(args)
-    total = 0
+    found_blocks = []  # (newest hit's timestamp, session header, lines, hits): printed newest first
     for sid in sids:
         info = sessions[sid]
         if use_prefilter:
@@ -399,7 +418,7 @@ def cmd_search(args) -> int:
         streams = [("main", None, tl.main)]
         if not args.main_only:
             streams += [("agent", aid, a["entries"]) for aid, a in tl.agents.items()]
-        printed_header = False
+        session_header = f"\n━━ session {sid}  {tl.title or ''}  [{tl.project}]  times UTC"
         for kind, aid, entries in streams:
             vis = [e for e in entries if visible(e, args)]
             hit_idx, spill_hits = [], {}
@@ -416,41 +435,58 @@ def cmd_search(args) -> int:
                             hit_idx.append(i)
             if not hit_idx:
                 continue
-            if not printed_header:
-                print(f"\n━━ session {sid}  {tl.title or ''}  [{tl.project}]")
-                printed_header = True
+            hits_here = set(hit_idx)
             for lo, hi in blocks(len(vis), hit_idx, before, after):
                 first = vis[lo]
+                lines = []
                 if kind == "main":
-                    print(f"── main · seq {vis[lo]['seq']}–{vis[hi]['seq']} · {tl.epoch_label(first['epoch'])}")
+                    lines.append(f"── main · seq {vis[lo]['seq']}–{vis[hi]['seq']} · {tl.epoch_label(first['epoch'])}")
                 else:
                     a = tl.agents[aid]
                     par = a["parent"]
-                    print(f"── subagent {aid} ({a['meta'].get('agentType')}: {a['meta'].get('description')}) · "
-                          f"started at main seq {par['seq'] if par else '?'} · {tl.epoch_label(first['epoch'])}")
-                hits_here = set(hit_idx)
+                    if par is None:
+                        how = "its start isn't in the main timeline"
+                    elif getattr(args, "tool_names", False):
+                        how = f"to read it: read_timeline from_seq={par['seq']}, with_subagents=true"
+                    else:
+                        how = f"to read it: timeline --from {par['seq']} --with-subagents"
+                    lines.append(f"── subagent {aid} ({a['meta'].get('agentType')}: {a['meta'].get('description')}) · "
+                                 f"started at main seq {par['seq'] if par else '?'} · {tl.epoch_label(first['epoch'])} · "
+                                 f"{how}")
                 for i in range(lo, hi + 1):
                     e = vis[i]
                     is_hit = i in hits_here
-                    print(row(e, args, " ▶ " if is_hit else "   ", rx if is_hit else None))
+                    lines.append(row(e, args, " ▶ " if is_hit else "   ", rx if is_hit else None))
                     if e["uuid"] in spill_hits:
                         p, found = spill_hits[e["uuid"]]
                         for ln, snippet in found[:args.spill_lines]:
-                            print(f"         ↳ {p.name}:{ln}: {snippet}")
+                            lines.append(f"         ↳ {p.name}:{ln}: {snippet}")
                         if len(found) > args.spill_lines:
-                            print(f"         ↳ … {len(found) - args.spill_lines} more match(es) in {p}")
+                            lines.append(f"         ↳ … {len(found) - args.spill_lines} more match(es) in {p}")
                     elif is_hit and kind == "main" and e["kind"] == "tool_use" and e["tool_use_id"]:
                         for aid2, a in tl.agents.items():
                             if a["parent"] is e:
-                                print(f"         ↳ started subagent {aid2}")
-                total += sum(1 for i in range(lo, hi + 1) if i in hits_here)
-                if args.max and total >= args.max:
-                    print(f"\n(stopped at --max {args.max})")
-                    return 0
+                                lines.append(f"         ↳ started subagent {aid2}")
+                hits = [vis[i] for i in range(lo, hi + 1) if i in hits_here]
+                found_blocks.append((max(h["ts"] or "" for h in hits), session_header, lines, len(hits)))
+    total = sum(b[3] for b in found_blocks)
     if total == 0:
         print("no matches")
         return 1
-    print(f"\n{total} matching message(s)")
+    shown, last_header = 0, None
+    for _, header, lines, n in sorted(found_blocks, key=lambda b: b[0], reverse=True):
+        if args.max and shown >= args.max:
+            break
+        if header != last_header:
+            print(header)
+            last_header = header
+        print("\n".join(lines))
+        shown += n
+    if shown < total:
+        print(f"\n{total} matching message(s), newest first; showing the {shown} most recent. "
+              "For older ones, raise the match limit or narrow by time or compaction period.")
+    else:
+        print(f"\n{total} matching message(s), newest first")
     return 0
 
 
@@ -487,6 +523,7 @@ def spill_matches(p: Path, rx, width: int) -> list:
 # ----------------------------------------------------------------- timeline
 
 def cmd_timeline(args) -> int:
+    """Print part of one session. Forward from --from, or backward: the --count shown messages before --before."""
     sessions = discover_sessions()
     sids = pick_sessions(sessions, [args.session], None)
     if len(sids) != 1:
@@ -494,34 +531,107 @@ def cmd_timeline(args) -> int:
         return 1
     tl = Timeline(sids[0], sessions[sids[0]])
     agents_by_parent = {id(a["parent"]): (aid, a) for aid, a in tl.agents.items() if a["parent"]}
-    if args.format == "text":
-        print(f"# session {tl.sid}  {tl.title or ''}  [{tl.project}]  {tl.compactions} compaction(s)")
-    for e in tl.main:
-        if not (args.from_seq <= e["seq"] <= args.to_seq) or not visible(e, args):
-            continue
-        emit(e, args, "   ")
-        if args.with_subagents and id(e) in agents_by_parent:
-            aid, a = agents_by_parent[id(e)]
-            if args.format == "text":
-                print(f"          ┌ subagent {aid} ({a['meta'].get('agentType')}: {a['meta'].get('description')})")
-            for se in a["entries"]:
-                if visible(se, args):
-                    emit(se, args, "          │ ")
-            if args.format == "text":
-                print("          └ end of subagent")
+    count = getattr(args, "count", None)
+    before = getattr(args, "before_seq", None)
+    from_seq = args.from_seq if args.from_seq is not None else 1
+    budget = getattr(args, "max_chars", None)
+    text = args.format == "text"
+
+    vis = [e for e in tl.main if visible(e, args)]
+    if before is not None:
+        cand = [e for e in vis if e["seq"] < before][::-1]  # newest first, reversed again for printing
+    else:
+        cand = [e for e in vis if from_seq <= e["seq"] <= args.to_seq]
+    chosen, used, size_stop, sub_shown, cut = [], 0, False, 0, 0
+    for e in cand:
+        if count is not None and len(chosen) >= count:
+            break
+        block, n_sub, n_cut = render_entry(e, args, agents_by_parent)
+        if budget is not None and used + len(block) > budget:
+            if chosen:
+                size_stop = True
+                break
+            block = block[:budget] + f"\n   [cut at {budget} characters: use a smaller width]"
+        chosen.append(block)
+        used += len(block) + 1
+        sub_shown += n_sub
+        cut += n_cut
+    shown_entries = cand[:len(chosen)]
+    if before is not None:
+        chosen.reverse()
+        shown_entries.reverse()
+
+    if text:
+        print(f"# session {tl.sid}  {tl.title or ''}  [{tl.project}]  {tl.compactions} compaction(s)  "
+              f"seq 1–{tl.main[-1]['seq'] if tl.main else 0}  times UTC")
+    for block in chosen:
+        print(block)
+    if not text:
+        return 0
+
+    parts = [f"shown {len(shown_entries)}" + (f" (+{sub_shown} subagent messages)" if sub_shown else "")]
+    if shown_entries:
+        first, last = shown_entries[0]["seq"], shown_entries[-1]["seq"]
+        older = any(e["seq"] < first for e in vis)
+        newer = any(e["seq"] > last for e in vis)
+        # Hidden entries are counted for the stretch this call covers, so a continued read never counts them twice.
+        if before is not None:
+            lo, hi = (first if older else 1), before - 1
+        else:
+            lo, hi = from_seq, (last if newer else args.to_seq)
+        hidden: dict = {}
+        for e in tl.main:
+            if lo <= e["seq"] <= hi and not visible(e, args):
+                label = hidden_label(e)
+                hidden[label] = hidden.get(label, 0) + 1
+        if hidden:
+            kinds = ", ".join(f"{k} {n}" for k, n in sorted(hidden.items(), key=lambda kv: -kv[1]))
+            parts.append(f"hidden {sum(hidden.values())} ({kinds})")
+        if cut:
+            parts.append(f"cut to width {args.width}: {cut} (width 0 = full text)")
+        if size_stop:
+            parts.append("stopped at the size limit")
+        # How to continue, named as the caller names it: MCP arguments, or command-line options.
+        back, fwd = ("before_seq=", "from_seq=") if getattr(args, "tool_names", False) else ("--before ", "--from ")
+        parts.append(f"older: {back}{first}" if older else "start of session")
+        parts.append(f"newer: {fwd}{last + 1}" if newer else "newest message")
+    else:
+        parts.append(f"no messages before seq {before}" if before is not None else f"no messages from seq {from_seq}")
+    print("# " + " · ".join(parts))
     return 0
 
 
-def emit(e: dict, args, prefix: str) -> None:
-    if args.format == "jsonl":
-        print(json.dumps({"seq": e["seq"], "epoch": e["epoch"], "timestamp": e["ts"], "kind": e["kind"],
-                          "tool": e["tool"], "tool_use_id": e["tool_use_id"], "agent_id": e["agent_id"],
-                          "branch": e["branch"], "uuid": e["uuid"], "file": e["file"], "line": e["line"],
-                          "spills": [str(p) for p in e["spills"]], "text": e["text"]}, ensure_ascii=False))
-    else:
-        print(row(e, args, prefix))
-        for p in e["spills"]:
-            print(f"{prefix}        + full output: {p}")
+def render_entry(e: dict, args, agents_by_parent: dict) -> tuple[str, int, int]:
+    """One main entry, with its subagent if asked: (text, subagent messages, messages cut to width)."""
+    lines, n_sub, n_cut = [], 0, 0
+
+    def add(x: dict, prefix: str) -> None:
+        nonlocal n_cut
+        if args.format == "jsonl":
+            lines.append(json.dumps({
+                "seq": x["seq"], "epoch": x["epoch"], "timestamp": x["ts"], "kind": x["kind"], "tool": x["tool"],
+                "tool_use_id": x["tool_use_id"], "agent_id": x["agent_id"], "branch": x["branch"], "uuid": x["uuid"],
+                "file": x["file"], "line": x["line"], "spills": [str(p) for p in x["spills"]], "text": x["text"]},
+                ensure_ascii=False))
+            return
+        lines.append(row(x, args, prefix))
+        if args.width > 0 and x["kind"] != "compact_boundary" and len(flat(x["text"])) > args.width:
+            n_cut += 1
+        for p in x["spills"]:
+            lines.append(f"{prefix}        + full output: {p}")
+
+    add(e, "   ")
+    if args.with_subagents and id(e) in agents_by_parent:
+        aid, a = agents_by_parent[id(e)]
+        if args.format == "text":
+            lines.append(f"          ┌ subagent {aid} ({a['meta'].get('agentType')}: {a['meta'].get('description')})")
+        for se in a["entries"]:
+            if visible(se, args):
+                add(se, "          │ ")
+                n_sub += 1
+        if args.format == "text":
+            lines.append("          └ end of subagent")
+    return "\n".join(lines), n_sub, n_cut
 
 
 # ----------------------------------------------------------------- sessions
@@ -543,6 +653,20 @@ def cmd_sessions(args) -> int:
 
 # --------------------------------------------------------------------- main
 
+def non_negative_int(v: str) -> int:
+    n = int(v)
+    if n < 0:
+        raise argparse.ArgumentTypeError("must be 0 or more")
+    return n
+
+
+def positive_int(v: str) -> int:
+    n = int(v)
+    if n < 1:
+        raise argparse.ArgumentTypeError("must be 1 or more")
+    return n
+
+
 def main() -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -554,15 +678,15 @@ def main() -> int:
     def common(p):
         p.add_argument("--no-summaries", action="store_true", help="hide compaction summaries")
         p.add_argument("--all", action="store_true", help="also show attachments, meta and empty thinking")
-        p.add_argument("--width", type=int, default=160, help="max chars per message (0 = full)")
+        p.add_argument("--width", type=non_negative_int, default=160, help="max chars per message (0 = full)")
 
     s = sub.add_parser("search", help="grep-like search with timeline context")
     s.add_argument("pattern")
     s.add_argument("-F", "--fixed", action="store_true", help="pattern is a literal string")
     s.add_argument("-i", "--ignore-case", action="store_true")
-    s.add_argument("-C", "--context", type=int, default=2, help="messages of context (default 2)")
-    s.add_argument("-B", "--before", type=int)
-    s.add_argument("-A", "--after", type=int)
+    s.add_argument("-C", "--context", type=non_negative_int, default=2, help="messages of context (default 2)")
+    s.add_argument("-B", "--before", type=non_negative_int)
+    s.add_argument("-A", "--after", type=non_negative_int)
     s.add_argument("--session", action="append", help="session id or prefix (repeatable)")
     s.add_argument("--project", help="substring of the project folder name")
     s.add_argument("--kind", type=lambda v: set(v.split(",")),
@@ -572,14 +696,17 @@ def main() -> int:
     s.add_argument("--until", help="ISO timestamp prefix")
     s.add_argument("--main-only", action="store_true", help="don't search subagent transcripts")
     s.add_argument("--no-spills", action="store_true", help="don't search large tool outputs stored apart")
-    s.add_argument("--spill-lines", type=int, default=3, help="matching lines to show per tool-output file")
-    s.add_argument("--max", type=int, help="stop after N matching messages")
+    s.add_argument("--spill-lines", type=non_negative_int, default=3, help="matching lines to show per tool-output file")
+    s.add_argument("--max", type=positive_int, help="show only the N most recent matching messages")
     common(s)
 
     t = sub.add_parser("timeline", help="print one session as a single timeline")
     t.add_argument("session", help="session id or prefix")
-    t.add_argument("--from", dest="from_seq", type=int, default=1)
-    t.add_argument("--to", dest="to_seq", type=int, default=10 ** 9)
+    t.add_argument("--from", dest="from_seq", type=int, help="read forward from this seq (default 1)")
+    t.add_argument("--to", dest="to_seq", type=int, default=10 ** 9, help="with --from: stop after this seq")
+    t.add_argument("--before", dest="before_seq", type=int,
+                   help="read backward: the --count shown messages before this seq (0 or less = the end)")
+    t.add_argument("--count", type=positive_int, help="at most N shown messages")
     t.add_argument("--with-subagents", action="store_true")
     t.add_argument("--format", choices=("text", "jsonl"), default="text",
                    help="jsonl = one clean JSON object per message (full text)")
@@ -589,8 +716,15 @@ def main() -> int:
     ls.add_argument("--project")
 
     args = ap.parse_args()
-    if args.cmd == "timeline" and args.format == "jsonl":
-        args.width = 0
+    if args.cmd == "timeline":
+        if args.before_seq is not None and (args.from_seq is not None or args.to_seq != 10 ** 9):
+            ap.error("--before can't be combined with --from or --to")
+        if args.before_seq is not None and args.before_seq <= 0:
+            args.before_seq = 10 ** 9  # the end of the session, as before_seq <= 0 in the MCP server
+        if args.before_seq is not None and args.count is None:
+            args.count = 50
+        if args.format == "jsonl":
+            args.width = 0
     return {"search": cmd_search, "timeline": cmd_timeline, "sessions": cmd_sessions}[args.cmd](args)
 
 

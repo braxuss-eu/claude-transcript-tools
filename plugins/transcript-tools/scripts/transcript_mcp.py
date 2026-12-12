@@ -12,6 +12,7 @@ import argparse
 import contextlib
 import io
 import json
+import re
 import sys
 import traceback
 from pathlib import Path
@@ -20,7 +21,7 @@ sys.dont_write_bytecode = True  # keep the plugin folder clean
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import transcript_search as ts  # noqa: E402
 
-SERVER_INFO = {"name": "transcript-tools", "version": "0.2.2"}
+SERVER_INFO = {"name": "transcript-tools", "version": "0.3.0"}
 DEFAULT_PROTOCOL = "2025-06-18"
 MAX_CHARS = 60000
 
@@ -29,33 +30,45 @@ INSTRUCTIONS = (
     "before any compaction, as one timeline without summaries. Use search_transcript or read_timeline "
     "when you need something from earlier in this session that is no longer in your context (an exact "
     "earlier message, decision, error, command or tool output), instead of saying you can't remember.\n"
-    "search_transcript and read_timeline cover only the current session. Do not call "
-    "search_other_sessions unless the user has explicitly asked, in this conversation, to look at "
-    "other sessions or other conversations."
+    "Both tools cover only the current session; they can't read other sessions."
 )
 
+# Kinds a search can match. attachment and meta are left out: both tools always hide them.
 KINDS = ["user_prompt", "assistant_text", "thinking", "tool_use", "tool_result", "command",
-         "compact_summary", "system", "attachment", "meta"]
+         "compact_summary", "system"]
 
-COMMON_SEARCH_PROPS = {
+# What a row of output means, for both tools.
+ROWS_NOTE = ("Each row: seq, compaction period (e0 = before the first compaction, eN = after compaction N), "
+             "time in UTC, kind (with the tool's name), text. ")
+
+SEARCH_PROPS = {
     "pattern": {"type": "string", "description": "Regular expression (Python syntax) to search for."},
     "fixed_string": {"type": "boolean", "default": False, "description": "Treat pattern as a literal string."},
     "ignore_case": {"type": "boolean", "default": True},
-    "context": {"type": "integer", "default": 2, "description": "Messages of context before and after each match."},
+    "context": {"type": "integer", "default": 2,
+                "description": "Messages of context before and after each match (0 or more)."},
     "kinds": {"type": "array", "items": {"type": "string", "enum": KINDS},
-              "description": "Only match messages of these kinds."},
+              "description": "Only match messages of these kinds. compact_summary needs hide_summaries false."},
     "compaction_period": {"type": "integer",
                           "description": "Only match in this period: 0 = before the first compaction, "
                                          "N = after compaction N."},
-    "since": {"type": "string", "description": "ISO timestamp prefix (UTC), e.g. YYYY-MM-DD or YYYY-MM-DDTHH:MM."},
-    "until": {"type": "string", "description": "ISO timestamp prefix (UTC)."},
-    "include_subagents": {"type": "boolean", "default": True},
+    "since": {"type": "string",
+              "description": "Only messages from this time on: ISO timestamp prefix in UTC, e.g. YYYY-MM-DD or "
+                             "YYYY-MM-DDTHH:MM."},
+    "until": {"type": "string",
+              "description": "Only messages up to this time: ISO timestamp prefix in UTC, inclusive of the whole "
+                             "prefix (YYYY-MM-DD includes that entire day)."},
+    "include_subagents": {"type": "boolean", "default": True, "description": "Also search subagent transcripts."},
     "include_tool_outputs": {"type": "boolean", "default": True,
                              "description": "Also search large tool outputs stored outside the transcript."},
     "hide_summaries": {"type": "boolean", "default": True,
                        "description": "Ignore compaction summaries, so only original messages match."},
-    "max_matches": {"type": "integer", "default": 20},
-    "width": {"type": "integer", "default": 300, "description": "Max characters per message (0 = full)."},
+    "max_matches": {"type": "integer", "default": 20,
+                    "description": "Show only the N most recent matching messages (1 or more). Matches close "
+                                   "together share a block, and a block is shown whole, so a few more may appear."},
+    "width": {"type": "integer", "default": 300,
+              "description": "Max characters per message (0 = full). A long matching message is cut to a window "
+                             "around the match, marked with how much was left out before and after it."},
 }
 
 SESSION_PROP = {"session_id": {
@@ -63,41 +76,55 @@ SESSION_PROP = {"session_id": {
     "description": "Filled in automatically by the transcript-tools plugin with the current session. "
                    "Never set it yourself; leave it out of your call."}}
 
+# The plugin's hook changes these calls' input. Auto mode then can't vouch for the other calls of the same
+# response, so they fail and have to be sent again.
+ALONE_NOTE = ("Call it in a response of its own, with no other tool calls: a hook fills in this call, and in "
+              "auto mode that makes any calls sent alongside it fail.")
+
 TOOLS = [
     {
         "name": "search_transcript",
         "description": "Search the current session's full transcript (all compaction periods, subagents and "
-                       "stored tool outputs). Each match is shown in its place in the timeline with context, "
-                       "its sequence number (seq) and compaction period. Use read_timeline to read around a match.",
-        "inputSchema": {"type": "object", "properties": {**COMMON_SEARCH_PROPS, **SESSION_PROP},
+                       "stored tool outputs), newest matches first. Each match is shown in its place in the "
+                       "timeline with context, marked with ▶ and its text with «…». " + ROWS_NOTE +
+                       "To read around a match in the main conversation, use read_timeline with its seq: "
+                       "from_seq to read it and what followed, or before_seq for what led to it (before_seq "
+                       "excludes that seq itself; give seq + 1 to include the match). Matches inside a subagent "
+                       "are numbered within it (a1, a2, …), not as main seqs: the block's header gives the "
+                       "read_timeline call that shows them. " + ALONE_NOTE,
+        "inputSchema": {"type": "object", "properties": {**SEARCH_PROPS, **SESSION_PROP},
                         "required": ["pattern"]},
         "annotations": {"title": "Search this session", "readOnlyHint": True, "openWorldHint": False},
     },
     {
         "name": "read_timeline",
-        "description": "Read part of the current session as one timeline (no dead branches), by sequence "
-                       "number (seq) as shown by search_transcript. At most 150 messages per call.",
+        "description": "Read part of the current session as one timeline (no dead branches), in chronological "
+                       "order. By default it reads backward from the newest message: the last `count` messages. "
+                       "Give before_seq to look further back (skipping the most recent ones), or from_seq to read "
+                       "forward from a point. seq numbers count from the start of the session and have gaps: "
+                       "hidden entries (attachments, meta, empty thinking, compaction summaries) use numbers "
+                       "too. " + ROWS_NOTE + "A footer gives what was hidden, how many messages were cut to "
+                       "width, whether the size limit stopped the read, and the before_seq / from_seq to continue "
+                       "with. " + ALONE_NOTE,
         "inputSchema": {"type": "object", "properties": {
-            "from_seq": {"type": "integer", "default": 1},
-            "to_seq": {"type": "integer", "description": "Default: from_seq + 49."},
-            "with_subagents": {"type": "boolean", "default": False},
-            "hide_summaries": {"type": "boolean", "default": True},
+            "before_seq": {"type": "integer",
+                           "description": "Read the `count` messages before this seq, not including it. Default, "
+                                          "or 0 or less: the end of the session. Not with from_seq."},
+            "from_seq": {"type": "integer",
+                         "description": "Read forward from this seq instead, including it. Not with before_seq."},
+            "count": {"type": "integer", "default": 50,
+                      "description": "Main-conversation messages to return, 1 to 150."},
+            "with_subagents": {"type": "boolean", "default": False,
+                               "description": "Also show each subagent's messages under the call that started it, "
+                                              "numbered within the subagent (a1, a2, …). They don't count toward "
+                                              "`count`, but do count toward the size limit."},
+            "hide_summaries": {"type": "boolean", "default": True,
+                               "description": "Hide compaction summaries. The line marking each compaction still "
+                                              "shows."},
             "width": {"type": "integer", "default": 600, "description": "Max characters per message (0 = full)."},
             **SESSION_PROP,
         }},
         "annotations": {"title": "Read this session", "readOnlyHint": True, "openWorldHint": False},
-    },
-    {
-        "name": "search_other_sessions",
-        "description": "ONLY when the user has explicitly asked to look at other sessions or other "
-                       "conversations: search the transcripts of other Claude Code sessions on this machine. "
-                       "Never use it on your own initiative.",
-        "inputSchema": {"type": "object", "properties": {
-            **COMMON_SEARCH_PROPS,
-            "session": {"type": "string", "description": "Session id or prefix (optional)."},
-            "project": {"type": "string", "description": "Substring of the project folder or working directory."},
-        }, "required": ["pattern"]},
-        "annotations": {"title": "Search other sessions", "readOnlyHint": True, "openWorldHint": False},
     },
 ]
 
@@ -112,7 +139,29 @@ def calling_session(a: dict) -> str:
         raise ToolError("No session_id: the transcript-tools PreToolUse hook didn't fill it in, so this call "
                         "can't be tied to a session. Check that the transcript-tools plugin and its hooks are "
                         "enabled.")
+    # A full id, matched exactly: a prefix would select every session that starts with it.
+    if not isinstance(sid, str) or not ts.UUID_RE.match(sid):
+        raise ToolError("session_id is not a full session id.")
     return sid
+
+
+def int_arg(a: dict, key: str, default=None, minimum=None):
+    """An integer argument, or a clear ToolError instead of a traceback when it isn't one.
+    An explicit null means the default."""
+    v = a.get(key)
+    if v is None:
+        v = default
+    if v is None:
+        return None
+    if isinstance(v, bool):
+        raise ToolError(f"{key} must be an integer.")
+    try:
+        n = int(v)
+    except (TypeError, ValueError):
+        raise ToolError(f"{key} must be an integer.") from None
+    if minimum is not None and n < minimum:
+        raise ToolError(f"{key} must be {minimum} or more.")
+    return n
 
 
 def run_cli(fn, **kw) -> str:
@@ -121,35 +170,65 @@ def run_cli(fn, **kw) -> str:
         fn(argparse.Namespace(**kw))
     out = buf.getvalue().strip() or "(no output)"
     if len(out) > MAX_CHARS:
-        out = out[:MAX_CHARS] + f"\n[output cut at {MAX_CHARS} characters: narrow the search or the seq range]"
+        out = out[:MAX_CHARS] + f"\n[output cut at {MAX_CHARS} characters: lower max_matches, context or width]"
     return out
 
 
-def search_args(a: dict, sessions, project) -> dict:
-    return {"pattern": a["pattern"], "fixed": bool(a.get("fixed_string")), "ignore_case": a.get("ignore_case", True),
-            "context": int(a.get("context", 2)), "before": None, "after": None, "session": sessions,
-            "project": project, "kind": set(a["kinds"]) if a.get("kinds") else None,
-            "epoch": a.get("compaction_period"), "since": a.get("since"), "until": a.get("until"),
+def search_args(a: dict, sid: str) -> dict:
+    pattern = a.get("pattern")
+    if not isinstance(pattern, str) or not pattern:
+        raise ToolError("pattern must be a non-empty string.")
+    if not a.get("fixed_string"):
+        try:
+            re.compile(pattern)
+        except re.error as e:
+            raise ToolError(f"pattern is not a valid regular expression: {e}. "
+                            "Fix it, or set fixed_string to search for it literally.") from None
+    return {"pattern": pattern, "fixed": bool(a.get("fixed_string")), "ignore_case": a.get("ignore_case", True),
+            "context": int_arg(a, "context", 2, minimum=0), "before": None, "after": None, "session": [sid],
+            "project": None, "kind": kinds_arg(a),
+            "epoch": int_arg(a, "compaction_period"), "since": a.get("since"), "until": a.get("until"),
             "main_only": not a.get("include_subagents", True), "no_spills": not a.get("include_tool_outputs", True),
-            "spill_lines": 3, "max": int(a.get("max_matches", 20)), "no_summaries": a.get("hide_summaries", True),
-            "all": False, "width": int(a.get("width", 300))}
+            "spill_lines": 3, "max": int_arg(a, "max_matches", 20, minimum=1),
+            "no_summaries": a.get("hide_summaries", True), "all": False,
+            "width": int_arg(a, "width", 300, minimum=0), "tool_names": True}
+
+
+def kinds_arg(a: dict):
+    """The kinds filter as a set, or a clear ToolError: an unknown kind would otherwise just match nothing."""
+    kinds = a.get("kinds")
+    if not kinds:
+        return None
+    if isinstance(kinds, str):
+        kinds = [kinds]
+    if not isinstance(kinds, list) or not all(isinstance(k, str) for k in kinds):
+        raise ToolError("kinds must be a list of kind names.")
+    unknown = [k for k in kinds if k not in KINDS]
+    if unknown:
+        raise ToolError(f"unknown kind(s): {', '.join(unknown)}. Valid kinds: {', '.join(KINDS)}.")
+    if "compact_summary" in kinds and a.get("hide_summaries", True):
+        raise ToolError("compact_summary needs hide_summaries set to false.")
+    return set(kinds)
 
 
 def call_tool(name: str, a: dict) -> str:
     if name == "search_transcript":
         sid = calling_session(a)
-        return run_cli(ts.cmd_search, **search_args(a, [sid], None))
+        return run_cli(ts.cmd_search, **search_args(a, sid))
     if name == "read_timeline":
         sid = calling_session(a)
-        start = int(a.get("from_seq", 1))
-        end = int(a.get("to_seq") or start + 49)
-        end = min(end, start + 149)
-        return run_cli(ts.cmd_timeline, session=sid, from_seq=start, to_seq=end,
+        before, start = int_arg(a, "before_seq"), int_arg(a, "from_seq")
+        if before is not None and start is not None:
+            raise ToolError("Give before_seq or from_seq, not both.")
+        count = int_arg(a, "count", 50)
+        if not 1 <= count <= 150:
+            raise ToolError("count must be from 1 to 150.")
+        if start is None and (before is None or before <= 0):
+            before = 10 ** 9  # the end of the session, as `--before 0` on the command line
+        return run_cli(ts.cmd_timeline, session=sid, before_seq=before, from_seq=start, to_seq=10 ** 9,
+                       count=count, max_chars=MAX_CHARS - 2000, tool_names=True,
                        with_subagents=bool(a.get("with_subagents")), format="text",
-                       no_summaries=a.get("hide_summaries", True), all=False, width=int(a.get("width", 600)))
-    if name == "search_other_sessions":
-        prefix = [a["session"]] if a.get("session") else None
-        return run_cli(ts.cmd_search, **search_args(a, prefix, a.get("project")))
+                       no_summaries=a.get("hide_summaries", True), all=False, width=int_arg(a, "width", 600, minimum=0))
     raise ToolError(f"unknown tool {name!r}")
 
 

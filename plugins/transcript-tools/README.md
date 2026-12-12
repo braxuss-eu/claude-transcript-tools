@@ -4,12 +4,12 @@ Lets Claude search the full transcript of the current session, including everyth
 
 | Part | Runs | Does |
 |---|---|---|
-| MCP server `transcript_mcp.py` | started by Claude Code | Tools for Claude: `search_transcript` and `read_timeline` on the current session; `search_other_sessions` only when the user asks. |
+| MCP server `transcript_mcp.py` | started by Claude Code | Tools for Claude: `search_transcript` and `read_timeline`, on the current session only. |
 | Hooks `transcript_index.py` | on session start, each prompt, stop, compaction, subagent stop, session end | Keeps the per-session catalog and `sessions.md`. No message text. |
 | Hook `fill_session.py` | before each `search_transcript` / `read_timeline` call | Puts the calling session's id into the call and approves it. |
 | `transcript_search.py` | by hand, and used by the MCP server | Rebuilds a session's timeline from the raw transcripts on demand, prints what was asked, keeps nothing. |
 
-> **Warning: permissions and the session hook.** The plugin's PreToolUse hook does two things for `search_transcript` and `read_timeline`: it sets which session they read (the calling one), and it approves the call without asking, in every permission mode (default, plan, accept edits and auto), not only in auto mode. You are not asked before these two tools run. Both tools are read-only and the hook limits them to the calling session's own transcript. If that hook is disabled, nothing sets the session: the tools refuse calls without one, but an agent that passes a session id itself would read that session, so it could read other conversations on this machine. `search_other_sessions` is never auto-approved; it goes through the normal permission flow, and its description orders the agent not to use it unless the user asks.
+> **Warning: permissions and the session hook.** The plugin's PreToolUse hook does two things for `search_transcript` and `read_timeline`: it sets which session they read (the calling one), and it approves the call without asking, in every permission mode (default, plan, accept edits and auto), not only in auto mode. You are not asked before these two tools run. Both tools are read-only and the hook limits them to the calling session's own transcript. If that hook is disabled, nothing sets the session: the tools refuse calls without one, but an agent that passes another session's full id itself would read that session, so it could read other conversations on this machine. The plugin has no tool for other sessions; only the command-line `transcript_search.py`, run by hand, reads them.
 
 ## Install
 
@@ -63,15 +63,16 @@ To remove it: `claude plugin uninstall transcript-tools`. The index in `~/.claud
 
 | Tool | Scope |
 |---|---|
-| `search_transcript` | Current session: regex search with context, filters by message kind, compaction period and time. Includes subagents and large tool outputs stored outside the transcript. Compaction summaries are ignored by default, so matches are original messages. |
-| `read_timeline` | Current session: read by sequence number (`seq`), up to 150 messages per call. |
-| `search_other_sessions` | Other sessions on this machine. Its description and the server's instructions order Claude to use it only when the user explicitly asks. |
+| `search_transcript` | Current session: regex search with context, filters by message kind, compaction period and time. Includes subagents and large tool outputs stored outside the transcript. Compaction summaries are ignored by default, so matches are original messages. Newest matches first, so a match limit keeps the most recent ones. |
+| `read_timeline` | Current session, looking back from the newest message: by default the last `count` messages (default 50, at most 150), in chronological order. `before_seq` looks further back, skipping the most recent; `from_seq` reads forward from a point instead. `seq` numbers count from the start of the session; hidden entries use them too, so a footer gives how many were hidden and of what kind, how many messages were cut to `width`, whether the size limit stopped the read, and the `before_seq` / `from_seq` to continue with. |
 
 ### How the tools know the current session
 
-`search_transcript` and `read_timeline` take a `session_id` argument that Claude never sets; their schema says so. The plugin's PreToolUse hook (`fill_session.py`) runs before each call to these two tools, reads the `session_id` Claude Code gives every hook (the session making that call), and returns it in `updatedInput`, overwriting anything the agent wrote. The server then reads only that session. If the hook didn't run, the call has no `session_id` and the server refuses it. So, while the hook runs, these tools read only the calling session, even when one process or MCP connection serves several.
+`search_transcript` and `read_timeline` take a `session_id` argument that Claude never sets; their schema says so. The plugin's PreToolUse hook (`fill_session.py`) runs before each call to these two tools, reads the `session_id` Claude Code gives every hook (the session making that call), and returns it in `updatedInput`, overwriting anything the agent wrote. The server then reads only that session. If the hook didn't run, the call has no `session_id` and the server refuses it. The server also accepts only a full session id and matches it exactly, never as a prefix. So, while the hook runs, these tools read only the calling session, even when one process or MCP connection serves several.
 
-Auto mode reviews a tool call before hooks run and won't approve a call whose input a hook then changed, so the hook also returns `permissionDecision: "allow"` for these two tools. Without it they would be denied in auto mode unless you had approved them in manual mode first. `search_other_sessions` is not touched by the hook.
+Auto mode reviews a tool call before hooks run and won't approve a call whose input a hook then changed, so the hook also returns `permissionDecision: "allow"` for these two tools. Without it they would be denied in auto mode unless you had approved them in manual mode first.
+
+Auto mode reviews all the tool calls of one response together, so when the hook changes one of them, the review of the others no longer holds and they fail, to be sent again. The descriptions of `search_transcript` and `read_timeline` therefore ask Claude to call them in a response of their own.
 
 ## Searching
 
@@ -90,8 +91,10 @@ python3 transcript_search.py search PATTERN [options]
   --no-summaries     hide compaction summaries (match and context use only the original text)
   --all              also show attachments and meta entries
   --width N          max characters per message (0 = full)
-  --max N            stop after N matching messages
+  --max N            show only the N most recent matching messages
 ```
+
+Matches are listed newest first; within each, the context reads in normal order.
 
 Each hit is shown in its place in the timeline:
 
@@ -102,16 +105,19 @@ Each hit is shown in its place in the timeline:
  ▶    43 e0 09:14:27 user_prompt              …keep the same «delimiter» as the import screen…
 ```
 
-- **Matches:** marked with `▶`, and the matching text with `«…»`.
-- **The header** says whether the hit is in the main conversation or in a subagent (with the main `seq` of the Agent call that started it), and which compaction period it's in.
+- **Matches:** marked with `▶`, and the matching text with `«…»`. A long message is cut to a window around the match; `[-A/+B chars]` says how much was left out before and after it.
+- **The header** says whether the hit is in the main conversation or in a subagent (with the main `seq` of the Agent call that started it, and how to read it with `timeline`), and which compaction period it's in.
+- **Rows** give `seq`, compaction period (`e0` = before the first compaction), time in UTC, kind and text. Rows inside a subagent are numbered within it (`a1`, `a2`, …), so they can't be mistaken for main `seq` numbers.
 - **Matches inside a large tool output** appear under the tool result that produced it, with the file name and line number.
 
 ## The whole timeline
 
 ```
-python3 transcript_search.py timeline SESSION [--from N] [--to M] [--with-subagents] [--no-summaries] [--all] [--width N]
+python3 transcript_search.py timeline SESSION [--from N [--to M] | --before N] [--count N] [--with-subagents] [--no-summaries] [--all] [--width N]
 python3 transcript_search.py timeline SESSION --format jsonl > timeline.jsonl
 ```
+
+By default it prints the whole session. `--before N` reads backward instead: the `--count` shown messages (default 50) before seq N, or before the end with `--before 0` (or less). In text format, a message longer than `--width` ends with `… [+N chars]`, and a last line sums up what was shown, hidden and cut, and where to continue in either direction.
 
 `--format jsonl` writes the cleaned-up conversation as one JSON object per message, with full text: `seq`, `epoch`, `timestamp`, `kind`, `tool`, `tool_use_id`, `agent_id`, `branch`, `uuid`, `file`, `line`, `spills`, `text`. It has no dead branches and no noise lines. Redirect it to a file if you want to work on it, and delete the file when you're done; nothing else keeps a copy.
 
